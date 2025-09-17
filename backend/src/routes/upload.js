@@ -47,6 +47,21 @@ router.put('/:id/chunk/:index', async (req,res)=>{
     if(idx >= up.totalChunks) return res.status(400).json({ error:'index_out_of_range' });
     if(up.status !== 'active') return res.status(409).json({ error:'not_active' });
 
+    // Validate Content-Length if provided to catch truncated/mismatched chunks
+    const cl = req.headers['content-length'];
+    if (cl !== undefined) {
+      const expectedSize = (idx === up.totalChunks - 1)
+        ? (up.size - (up.chunkSize * (up.totalChunks - 1)))
+        : up.chunkSize;
+      const provided = Number(cl);
+      if (!Number.isFinite(provided) || provided < 0) {
+        return res.status(400).json({ error:'bad_content_length' });
+      }
+      if (provided !== expectedSize) {
+        return res.status(400).json({ error:'bad_chunk_size', expected: expectedSize, got: provided });
+      }
+    }
+
     const base = path.join(DATA_DIR, uploadId, 'chunks');
     await fse.ensureDir(base);
     const partPath = path.join(base, `${idx}.part`);
@@ -73,11 +88,18 @@ router.put('/:id/chunk/:index', async (req,res)=>{
     const stat = await fse.stat(partPath);
     const bytesWritten = stat.size;
 
-    // Update DB: add uploaded chunk and bytes
-    await Upload.updateOne(
+    // Update DB with idempotency under concurrency:
+    // First, add the chunk index; only if it was newly added, increment bytes.
+    const addedRes = await Upload.updateOne(
       { uploadId },
-      { $addToSet: { uploadedChunks: idx }, $inc: { bytes: bytesWritten } }
+      { $addToSet: { uploadedChunks: idx } }
     );
+    if (addedRes && addedRes.modifiedCount > 0) {
+      await Upload.updateOne(
+        { uploadId },
+        { $inc: { bytes: bytesWritten } }
+      );
+    }
 
     return res.json({ stored: true, bytesReceived: bytesWritten });
   }catch(e){
